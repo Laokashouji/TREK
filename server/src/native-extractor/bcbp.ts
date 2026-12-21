@@ -132,15 +132,19 @@ export function parseBcbp(raw: string, referenceDate?: Date): KiReservation[] {
   return results;
 }
 
-/** Find and parse any embedded BCBP string inside plain text (e.g., PDF or email text). */
+/** Find and parse any embedded BCBP string (single- or multi-leg) inside plain text. */
 export function extractBcbpFromText(text: string, referenceDate?: Date): KiReservation[] {
-  const candidates = text.match(
-    /M[1-9][A-Z /]{18,22}[E ][A-Z0-9 ]{7}[A-Z]{6}[A-Z0-9 ]{8}\d{3}[A-Z][0-9A-Z ]{10}[0-9A-F]{2}/g,
-  );
-  if (!candidates) return [];
   const results: KiReservation[] = [];
-  for (const candidate of candidates) {
-    results.push(...parseBcbp(candidate, referenceDate));
+  const headerRe = /M[1-9][A-Z /]{20}[E ][A-Z0-9 ]{7}[A-Z]{6}[A-Z0-9 ]{8}\d{3}[A-Z][0-9A-Z ]{10}[0-9A-F]{2}/g;
+  let match: RegExpExecArray | null;
+  while ((match = headerRe.exec(text)) !== null) {
+    const lineEnd = text.indexOf('\n', match.index);
+    const slice = (lineEnd === -1 ? text.slice(match.index) : text.slice(match.index, lineEnd)).replace(/\r$/, '');
+    const parsed = parseBcbp(slice, referenceDate);
+    if (parsed.length > 0) {
+      results.push(...parsed);
+      headerRe.lastIndex = lineEnd === -1 ? text.length : lineEnd;
+    }
   }
   return results;
 }

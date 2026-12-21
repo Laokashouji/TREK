@@ -62,7 +62,7 @@ const onListen = () => {
     '  TREK API started',
     `  Version         ${APP_VERSION}`,
     ...(HOST ? [`  Host:           ${HOST}`] : []),
-    `  ${inDocker ? 'Container Port' : 'Port          '}: ${PORT}`,
+    `  ${inDocker ? 'Container Port:' : 'Port:          '} ${PORT}`,
     `  App URL:        ${appUrl}`,
     `  Environment:    ${env.app.nodeEnv || 'development'}`,
     // Which database this process runs on, so an operator sees after a move

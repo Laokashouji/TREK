@@ -35,6 +35,7 @@ npm run macos:install
 ```bash
 npm run macos:status     # 查看 PID、实际 RSS 内存、健康状态、解析器与 MCP 地址
 npm run macos:logs       # 查看 trek.log 与 launchd 日志
+npm run macos:start      # 启动已安装的后台服务（stop 后恢复用）
 npm run macos:restart    # 重新同步构建产物并平滑重启
 npm run macos:stop       # 停止后台服务（保留 plist）
 npm run macos:uninstall  # 停止并移除 ~/Library/LaunchAgents/com.liketrek.trek.plist

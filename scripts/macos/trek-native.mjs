@@ -15,12 +15,16 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   cpSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -136,9 +140,18 @@ export function stageNativeBuild() {
   return { version: readRootVersion(), ...envResult };
 }
 
+function resolveNpmBinary() {
+  const name = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const sibling = path.join(path.dirname(process.execPath), name);
+  if (existsSync(sibling)) return sibling;
+  for (const fallback of ['/opt/homebrew/bin/npm', '/usr/local/bin/npm', '/usr/bin/npm']) {
+    if (existsSync(fallback)) return fallback;
+  }
+  throw new Error(`Could not locate npm beside ${process.execPath} or in standard system directories.`);
+}
+
 function runFullBuild() {
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  execFileSync(npmCmd, ['run', 'build'], { cwd: REPO_ROOT, stdio: 'inherit' });
+  execFileSync(resolveNpmBinary(), ['run', 'build'], { cwd: REPO_ROOT, stdio: 'inherit' });
   const staged = stageNativeBuild();
   console.log(`[trek-native] Staged v${staged.version} into server/public/ (zero-Docker ready).`);
   if (staged.created) {
@@ -235,13 +248,18 @@ function bootoutIfLoaded() {
   }
 }
 
+export function formatLocalOrigin(host, port) {
+  const connectHost = !host || host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  const formattedHost = connectHost.includes(':') && !connectHost.startsWith('[') ? `[${connectHost}]` : connectHost;
+  return `http://${formattedHost}:${port}`;
+}
+
 function readServerOrigin() {
   const envMap = readEnvMap(path.join(SERVER_DIR, '.env'));
   const port = envMap.get('PORT') || '3000';
   const host = envMap.get('HOST');
-  const connectHost = !host || host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
   return {
-    origin: `http://${connectHost}:${port}`,
+    origin: formatLocalOrigin(host, port),
     appUrl: envMap.get('APP_URL') || `http://localhost:${port}`,
   };
 }
@@ -353,13 +371,42 @@ function uninstallService() {
   }
 }
 
+function isServiceLoaded() {
+  try {
+    execFileSync('/bin/launchctl', ['print', `${guiDomain()}/${SERVICE_LABEL}`], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function startService() {
+  assertMacOs();
+  if (!existsSync(PLIST_PATH)) {
+    throw new Error('LaunchAgent is not installed. Run "npm run macos:install" first.');
+  }
+  stageNativeBuild();
+  if (isServiceLoaded()) {
+    execFileSync('/bin/launchctl', ['kickstart', `${guiDomain()}/${SERVICE_LABEL}`], { stdio: 'inherit' });
+  } else {
+    execFileSync('/bin/launchctl', ['bootstrap', guiDomain(), PLIST_PATH], { stdio: 'inherit' });
+  }
+  const { origin } = readServerOrigin();
+  const ready = await waitForHealth(origin);
+  console.log(ready ? '[trek-native] Started and healthy.' : '[trek-native] Started; health check still warming up.');
+}
+
 async function restartService() {
   assertMacOs();
   if (!existsSync(PLIST_PATH)) {
     throw new Error('LaunchAgent is not installed. Run "npm run macos:install" first.');
   }
   stageNativeBuild();
-  execFileSync('/bin/launchctl', ['kickstart', '-k', `${guiDomain()}/${SERVICE_LABEL}`], { stdio: 'inherit' });
+  if (isServiceLoaded()) {
+    execFileSync('/bin/launchctl', ['kickstart', '-k', `${guiDomain()}/${SERVICE_LABEL}`], { stdio: 'inherit' });
+  } else {
+    execFileSync('/bin/launchctl', ['bootstrap', guiDomain(), PLIST_PATH], { stdio: 'inherit' });
+  }
   const { origin } = readServerOrigin();
   const ready = await waitForHealth(origin);
   console.log(ready ? '[trek-native] Restarted and healthy.' : '[trek-native] Restarted; health check still warming up.');
@@ -410,6 +457,22 @@ async function showStatus() {
   }
 }
 
+function readTailLines(filePath, maxLines = 40, maxBytes = 64 * 1024) {
+  const { size } = statSync(filePath);
+  if (size === 0) return '';
+  const bytesToRead = Math.min(size, maxBytes);
+  const offset = size - bytesToRead;
+  const buf = Buffer.allocUnsafe(bytesToRead);
+  const fd = openSync(filePath, 'r');
+  try {
+    readSync(fd, buf, 0, bytesToRead, offset);
+  } finally {
+    closeSync(fd);
+  }
+  const lines = buf.toString('utf8').split(/\r?\n/);
+  return lines.slice(-maxLines).join('\n');
+}
+
 function showLogs() {
   const logsDir = path.join(SERVER_DIR, 'data', 'logs');
   const candidates = [
@@ -423,8 +486,7 @@ function showLogs() {
   }
   for (const file of candidates) {
     console.log(`=== ${file} (last 40 lines) ===`);
-    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
-    console.log(lines.slice(-40).join('\n'));
+    console.log(readTailLines(file, 40));
   }
 }
 
@@ -438,6 +500,7 @@ Commands:
   start               Run TREK natively in foreground (zero Docker)
   install-service     Install & start macOS launchd LaunchAgent (${SERVICE_LABEL})
   uninstall-service   Stop and remove macOS launchd LaunchAgent
+  start-service       Start an installed launchd service (after stop-service)
   restart-service     Re-stage and restart the launchd service
   stop-service        Stop the launchd service without removing the plist
   status              Show launchd PID, RSS memory, health, extractor, and MCP URL
@@ -468,6 +531,9 @@ async function main() {
       break;
     case 'uninstall-service':
       uninstallService();
+      break;
+    case 'start-service':
+      await startService();
       break;
     case 'restart-service':
       await restartService();

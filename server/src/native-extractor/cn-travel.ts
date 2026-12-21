@@ -3,11 +3,11 @@
  * (12306 rail tickets, domestic/international flight itineraries from Ctrip /
  * Fliggy / Qunar / Umetrip / airlines, and Chinese hotel confirmations).
  *
- * Intentionally high-precision: only emits a reservation when the core fields
- * (number + route + date, or hotel name + check-in/out dates) are clearly
- * present, leaving ambiguous/unstructured documents to TREK's LLM fallback.
+ * Intentionally high-precision and linear-time (no adjacent unbounded
+ * whitespace quantifiers): only emits a reservation when core fields are
+ * clearly present, leaving ambiguous documents to TREK's LLM fallback.
  */
-import type { KiReservation } from './types';
+import { addDaysIso, type KiReservation } from './types';
 
 /** Common Chinese airport names mapped to IATA codes so TREK resolves coordinates & timezones locally. */
 const CN_AIRPORT_TO_IATA: ReadonlyArray<[string, string]> = [
@@ -87,25 +87,39 @@ function pad2(value: string): string {
 }
 
 function parseDateIso(raw: string): string | null {
-  const cn = /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/.exec(raw);
+  const cn = /(\d{4})[ \t]?年[ \t]?(\d{1,2})[ \t]?月[ \t]?(\d{1,2})[ \t]?日?/.exec(raw);
   if (cn) return `${cn[1]}-${pad2(cn[2])}-${pad2(cn[3])}`;
   const iso = /(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(raw);
   if (iso) return `${iso[1]}-${pad2(iso[2])}-${pad2(iso[3])}`;
   return null;
 }
 
+function parseAmount(raw: string): number | null {
+  const normalized = raw.replaceAll(',', '');
+  const val = Number(normalized);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+/** Parse currency + amount, preserving thousand-separator commas (e.g. `￥2,460.50`). */
 function parsePrice(text: string): { price: number; priceCurrency: string } | null {
-  const cny =
-    /(?:票价|总价|实付|订单金额|房费|金额|合计)?\s*(?:￥|¥|RMB|CNY)\s*(\d+(?:\.\d{1,2})?)/i.exec(text) ??
-    /(?:票价|总价|实付|订单金额|合计)\s*[:：]?\s*(\d+(?:\.\d{1,2})?)\s*元/.exec(text);
-  if (cny) {
-    const val = Number(cny[1]);
-    if (Number.isFinite(val) && val > 0) return { price: val, priceCurrency: 'CNY' };
+  const cnySymbol = /(?:￥|¥|RMB|CNY)[ \t]{0,3}(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?/i.exec(text);
+  if (cnySymbol) {
+    const val = parseAmount(cnySymbol[2] ? `${cnySymbol[1]}.${cnySymbol[2]}` : cnySymbol[1]);
+    if (val !== null) return { price: val, priceCurrency: 'CNY' };
   }
-  const fx = /(?:总价|合计|Total)\s*[:：]?\s*(USD|EUR|JPY|GBP|HKD|SGD|KRW)\s*(\d+(?:\.\d{1,2})?)/i.exec(text);
+  const cnyYuan =
+    /(?:票价|总价|实付|订单金额|房费|合计)[:：]?[ \t]{0,3}(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?[ \t]?元/.exec(text);
+  if (cnyYuan) {
+    const val = parseAmount(cnyYuan[2] ? `${cnyYuan[1]}.${cnyYuan[2]}` : cnyYuan[1]);
+    if (val !== null) return { price: val, priceCurrency: 'CNY' };
+  }
+  const fx =
+    /(?:总价|合计|Total)[:：]?[ \t]{0,3}(USD|EUR|JPY|GBP|HKD|SGD|KRW)[ \t]{0,3}(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?/i.exec(
+      text,
+    );
   if (fx) {
-    const val = Number(fx[2]);
-    if (Number.isFinite(val) && val > 0) return { price: val, priceCurrency: fx[1].toUpperCase() };
+    const val = parseAmount(fx[3] ? `${fx[2]}.${fx[3]}` : fx[2]);
+    if (val !== null) return { price: val, priceCurrency: fx[1].toUpperCase() };
   }
   return null;
 }
@@ -113,7 +127,7 @@ function parsePrice(text: string): { price: number; priceCurrency: string } | nu
 function normalizeStationName(raw: string): string {
   const cleaned = raw
     .trim()
-    .replace(/[（(][^）)]*[）)]/g, '')
+    .replace(/[（(][^）)\n]{0,20}[）)]/g, '')
     .trim();
   if (!cleaned) return '';
   return cleaned.endsWith('站') ? cleaned : `${cleaned}站`;
@@ -128,48 +142,83 @@ function resolveCnAirportIata(name: string): string | undefined {
   return undefined;
 }
 
+/** Extract an optional date + HH:MM from a labeled time field (e.g. `到达时间：2026-05-02 06:15`). */
+function extractLabeledDateTime(text: string, labelPattern: RegExp): { date: string | null; hm: string } | null {
+  const match = labelPattern.exec(text);
+  if (!match) return null;
+  const tail = match[1];
+  const hmMatch = /\b([01]?\d|2[0-3]):([0-5]\d)\b/.exec(tail);
+  if (!hmMatch) return null;
+  return {
+    date: parseDateIso(tail),
+    hm: `${pad2(hmMatch[1])}:${hmMatch[2]}`,
+  };
+}
+
+function resolveArrivalIso(
+  depDate: string,
+  depHm: string | undefined,
+  arrDate: string | null,
+  arrHm: string | undefined,
+): string | undefined {
+  if (!arrHm) return undefined;
+  const effectiveDate = arrDate ?? (depHm && arrHm < depHm ? addDaysIso(depDate, 1) : depDate);
+  return `${effectiveDate}T${arrHm}:00`;
+}
+
 /** Extract China Railway 12306 train confirmation (email / e-ticket PDF / SMS / TXT). */
 export function extract12306Trains(text: string): KiReservation[] {
   const trainMatch =
-    /(?:^|[\s,，:：([【])([GDCZTKSY]\d{1,4})\s*次/i.exec(text) ??
-    /(?:车次|列车)\s*[:：]?\s*([GDCZTKSY]\d{1,4})\b/i.exec(text);
+    /(?:^|[\s,，:：([【])([GDCZTKSY]\d{1,4})[ \t]?次/i.exec(text) ??
+    /(?:车次|列车)[:：]?[ \t]{0,3}([GDCZTKSY]\d{1,4})\b/i.exec(text);
   if (!trainMatch) return [];
 
   const trainNumber = trainMatch[1].toUpperCase();
   const dateIso = parseDateIso(text);
   if (!dateIso) return [];
 
-  // Route patterns: "北京南站 — 上海虹桥站", "成都东 -> 重庆北", "成都东站开往重庆北站", "北京南-上海虹桥"
-  const routeMatch = /([\u4e00-\u9fa5]{2,8}站?)\s*(?:—|–|->|→|至|开往|-)\s*([\u4e00-\u9fa5]{2,8}站?)/.exec(text);
-  const depStation = routeMatch?.[1] ?? /(?:出发站|始发站|上车站)\s*[:：]\s*([\u4e00-\u9fa5]{2,8}站?)/.exec(text)?.[1];
-  const arrStation = routeMatch?.[2] ?? /(?:到达站|终到站|下车站)\s*[:：]\s*([\u4e00-\u9fa5]{2,8}站?)/.exec(text)?.[1];
+  // Prefer explicit labeled stations first; fall back to station-pair notation (`北京南站 — 上海虹桥站`).
+  const labeledDep = /(?:出发站|始发站|上车站)[:：][ \t]{0,3}([\u4e00-\u9fa5]{2,8}站?)/.exec(text)?.[1];
+  const labeledArr = /(?:到达站|终到站|下车站)[:：][ \t]{0,3}([\u4e00-\u9fa5]{2,8}站?)/.exec(text)?.[1];
+  const stationPair =
+    !labeledDep || !labeledArr
+      ? (/([\u4e00-\u9fa5]{2,8}站)[ \t]{0,3}(?:—|–|->|→|至|开往|-)[ \t]{0,3}([\u4e00-\u9fa5]{2,8}站)/.exec(text) ??
+        new RegExp(
+          `${trainNumber}[ \\t]?次[ \\t,，]{1,4}([\\u4e00-\\u9fa5]{2,8}站?)[ \\t]{0,3}(?:—|–|->|→|至|开往|-)[ \\t]{0,3}([\\u4e00-\\u9fa5]{2,8}站?)`,
+          'i',
+        ).exec(text))
+      : null;
+
+  const depStation = labeledDep ?? stationPair?.[1];
+  const arrStation = labeledArr ?? stationPair?.[2];
   if (!depStation || !arrStation) return [];
 
-  const depTimeMatch =
-    /(\d{1,2}:\d{2})\s*(?:开|出发|发车)/.exec(text) ??
-    /(?:出发时间|发车时间)\s*[:：]\s*(?:\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?\s*)?(\d{1,2}:\d{2})/.exec(text);
-  const arrTimeMatch =
-    /(\d{1,2}:\d{2})\s*(?:到|到达)/.exec(text) ??
-    /(?:到达时间)\s*[:：]\s*(?:\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?\s*)?(\d{1,2}:\d{2})/.exec(text);
+  const depLabeled = extractLabeledDateTime(text, /(?:出发时间|发车时间)[:：][ \t]{0,3}([^\n]{4,30})/);
+  const arrLabeled = extractLabeledDateTime(text, /到达时间[:：][ \t]{0,3}([^\n]{4,30})/);
+  const depOpen = /([01]?\d|2[0-3]):([0-5]\d)[ \t]?(?:开|出发|发车)/.exec(text);
+  const arrOpen = /([01]?\d|2[0-3]):([0-5]\d)[ \t]?(?:到|到达)/.exec(text);
 
-  let depHm = depTimeMatch?.[1];
-  let arrHm = arrTimeMatch?.[1];
+  let depHm = depLabeled?.hm ?? (depOpen ? `${pad2(depOpen[1])}:${depOpen[2]}` : undefined);
+  let arrHm = arrLabeled?.hm ?? (arrOpen ? `${pad2(arrOpen[1])}:${arrOpen[2]}` : undefined);
   if (!depHm) {
-    const span = /(\d{1,2}:\d{2})\s*(?:-|—|–|~|至|→|->)\s*(\d{1,2}:\d{2})/.exec(text);
+    const span = /([01]?\d|2[0-3]):([0-5]\d)[ \t]{0,2}(?:-|—|–|~|至|→|->)[ \t]{0,2}([01]?\d|2[0-3]):([0-5]\d)/.exec(
+      text,
+    );
     if (span) {
-      depHm = span[1];
-      arrHm = arrHm ?? span[2];
+      depHm = `${pad2(span[1])}:${span[2]}`;
+      arrHm = arrHm ?? `${pad2(span[3])}:${span[4]}`;
     }
   }
 
-  const departureTime = depHm ? `${dateIso}T${depHm.padStart(5, '0')}:00` : dateIso;
-  const arrivalTime = arrHm ? `${dateIso}T${arrHm.padStart(5, '0')}:00` : undefined;
+  const depDate = depLabeled?.date ?? dateIso;
+  const departureTime = depHm ? `${depDate}T${depHm}:00` : depDate;
+  const arrivalTime = resolveArrivalIso(depDate, depHm, arrLabeled?.date ?? null, arrHm);
 
   const orderMatch =
-    /(?:订单号|电子客票号|取票号)\s*[:：]\s*([A-Z0-9]{6,20})/i.exec(text) ?? /\b(E[A-Z]\d{8})\b/.exec(text);
-  const seatMatch = /(\d{1,2}车(?:厢)?\s*\d{1,3}[A-F上下中]?号?(?:座|铺)?)/.exec(text);
+    /(?:订单号|电子客票号|取票号)[:：][ \t]{0,3}([A-Z0-9]{6,20})/i.exec(text) ?? /\b(E[A-Z]\d{8})\b/.exec(text);
+  const seatMatch = /(\d{1,2}车(?:厢)?[ \t]?\d{1,3}[A-F上下中]?号?(?:座|铺)?)/.exec(text);
   const classMatch = /(商务座|特等座|一等座|二等座|优选一等座|高级软卧|软卧|硬卧|动卧|软座|硬座|无座)/.exec(text);
-  const gateMatch = /检票口\s*[:：]?\s*([A-Z0-9\u4e00-\u9fa5-]{1,12})/i.exec(text);
+  const gateMatch = /检票口[:：]?[ \t]{0,2}([A-Z0-9\u4e00-\u9fa5-]{1,12})/i.exec(text);
   const price = parsePrice(text);
   const cancelled = /退票成功|已退票|已取消/.test(text);
 
@@ -177,11 +226,11 @@ export function extract12306Trains(text: string): KiReservation[] {
     {
       '@type': 'TrainReservation',
       ...(orderMatch ? { reservationNumber: orderMatch[1] } : {}),
-      ...(seatMatch ? { seat: seatMatch[1].replace(/\s+/g, '') } : {}),
+      ...(seatMatch ? { seat: seatMatch[1].replace(/[ \t]+/g, '') } : {}),
       ...(classMatch ? { class: classMatch[1] } : {}),
       ...(gateMatch ? { platform: gateMatch[1] } : {}),
-      ...(price ? price : {}),
-      ...(cancelled ? { reservationStatus: 'ReservationCancelled' } : { reservationStatus: 'ReservationConfirmed' }),
+      ...(price ?? {}),
+      reservationStatus: cancelled ? 'ReservationCancelled' : 'ReservationConfirmed',
       reservationFor: {
         '@type': 'TrainTrip',
         trainNumber,
@@ -199,7 +248,7 @@ export function extract12306Trains(text: string): KiReservation[] {
 /** Extract Chinese airline / OTA (携程/飞猪/去哪儿/航旅纵横) flight booking text. */
 export function extractCnFlights(text: string): KiReservation[] {
   const flightMatch =
-    /(?:航班号|航班)\s*[:：]?\s*([A-Z0-9]{2}\d{3,4})\b/.exec(text) ??
+    /(?:航班号|航班)[:：]?[ \t]{0,3}([A-Z0-9]{2}\d{3,4})\b/.exec(text) ??
     /(?:^|[\s,，(（【])((?:CA|MU|CZ|HU|3U|ZH|MF|SC|FM|HO|9C|GS|EU|CX|NH|JL|SQ)\d{3,4})\b/.exec(text);
   if (!flightMatch) return [];
 
@@ -208,19 +257,18 @@ export function extractCnFlights(text: string): KiReservation[] {
   const dateIso = parseDateIso(text);
   if (!dateIso) return [];
 
-  // Look for explicit IATA route like "TFU → HND" or "CTU - PEK" or Chinese airport names.
   let depIata: string | undefined;
   let arrIata: string | undefined;
   let depName: string | undefined;
   let arrName: string | undefined;
 
-  const iataRoute = /\b([A-Z]{3})\s*(?:->|→|—|–|-|至)\s*([A-Z]{3})\b/.exec(text);
+  const iataRoute = /\b([A-Z]{3})[ \t]{0,3}(?:->|→|—|–|-|至)[ \t]{0,3}([A-Z]{3})\b/.exec(text);
   if (iataRoute) {
     depIata = iataRoute[1];
     arrIata = iataRoute[2];
   } else {
-    const depLine = /(?:出发机场|起飞机场|出发地|出发)\s*[:：]\s*([^\n，,]{2,24})/.exec(text)?.[1]?.trim();
-    const arrLine = /(?:到达机场|降落机场|目的地|到达)\s*[:：]\s*([^\n，,]{2,24})/.exec(text)?.[1]?.trim();
+    const depLine = /(?:出发机场|起飞机场|出发地|出发)[:：][ \t]{0,3}([^\n，,]{2,24})/.exec(text)?.[1]?.trim();
+    const arrLine = /(?:到达机场|降落机场|目的地|到达)[:：][ \t]{0,3}([^\n，,]{2,24})/.exec(text)?.[1]?.trim();
     if (depLine && arrLine) {
       depName = depLine;
       arrName = arrLine;
@@ -246,26 +294,32 @@ export function extractCnFlights(text: string): KiReservation[] {
     }
   }
 
-  if (!depIata && !depName) return [];
-  if (!arrIata && !arrName) return [];
+  if ((!depIata && !depName) || (!arrIata && !arrName)) return [];
 
-  const depHm =
-    /(?:起飞时间|出发时间)\s*[:：]\s*(?:\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?\s*)?(\d{1,2}:\d{2})/.exec(text)?.[1] ??
-    /(\d{1,2}:\d{2})\s*(?:起飞|出发)/.exec(text)?.[1];
-  const arrHm =
-    /(?:到达时间|降落时间)\s*[:：]\s*(?:\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?\s*)?(\d{1,2}:\d{2})/.exec(text)?.[1] ??
-    /(\d{1,2}:\d{2})\s*(?:到达|降落)/.exec(text)?.[1];
+  const depLabeled = extractLabeledDateTime(text, /(?:起飞时间|出发时间)[:：][ \t]{0,3}([^\n]{4,30})/);
+  const arrLabeled = extractLabeledDateTime(text, /(?:到达时间|降落时间)[:：][ \t]{0,3}([^\n]{4,30})/);
+  const depSuffix = /([01]?\d|2[0-3]):([0-5]\d)[ \t]?(?:起飞|出发)/.exec(text);
+  const arrSuffix = /([01]?\d|2[0-3]):([0-5]\d)[ \t]?(?:到达|降落)/.exec(text);
 
-  const timeSpan = !depHm && !arrHm ? /(\d{1,2}:\d{2})\s*(?:-|—|–|~|至|→|->)\s*(\d{1,2}:\d{2})/.exec(text) : null;
-  const finalDepHm = depHm ?? timeSpan?.[1];
-  const finalArrHm = arrHm ?? timeSpan?.[2];
+  let finalDepHm = depLabeled?.hm ?? (depSuffix ? `${pad2(depSuffix[1])}:${depSuffix[2]}` : undefined);
+  let finalArrHm = arrLabeled?.hm ?? (arrSuffix ? `${pad2(arrSuffix[1])}:${arrSuffix[2]}` : undefined);
+  if (!finalDepHm && !finalArrHm) {
+    const timeSpan = /([01]?\d|2[0-3]):([0-5]\d)[ \t]{0,2}(?:-|—|–|~|至|→|->)[ \t]{0,2}([01]?\d|2[0-3]):([0-5]\d)/.exec(
+      text,
+    );
+    if (timeSpan) {
+      finalDepHm = `${pad2(timeSpan[1])}:${timeSpan[2]}`;
+      finalArrHm = `${pad2(timeSpan[3])}:${timeSpan[4]}`;
+    }
+  }
 
-  const departureTime = finalDepHm ? `${dateIso}T${finalDepHm.padStart(5, '0')}:00` : dateIso;
-  const arrivalTime = finalArrHm ? `${dateIso}T${finalArrHm.padStart(5, '0')}:00` : undefined;
+  const depDate = depLabeled?.date ?? dateIso;
+  const departureTime = finalDepHm ? `${depDate}T${finalDepHm}:00` : depDate;
+  const arrivalTime = resolveArrivalIso(depDate, finalDepHm, arrLabeled?.date ?? null, finalArrHm);
 
-  const pnrMatch = /(?:PNR|预订编号|订座记录|票号|电子客票号|订单号)\s*[:：]\s*([A-Z0-9-]{6,22})/i.exec(text);
+  const pnrMatch = /(?:PNR|预订编号|订座记录|票号|电子客票号|订单号)[:：][ \t]{0,3}([A-Z0-9-]{6,22})/i.exec(text);
   const cabinMatch = /(头等舱|公务舱|商务舱|超级经济舱|明珠经济舱|经济舱)/.exec(text);
-  const seatMatch = /(?:座位号?|座位)\s*[:：]?\s*(\d{1,2}[A-K])\b/i.exec(text);
+  const seatMatch = /(?:座位号?|座位)[:：]?[ \t]{0,2}(\d{1,2}[A-K])\b/i.exec(text);
   const price = parsePrice(text);
   const cancelled = /退票成功|航班取消|已取消/.test(text);
 
@@ -275,8 +329,8 @@ export function extractCnFlights(text: string): KiReservation[] {
       ...(pnrMatch ? { reservationNumber: pnrMatch[1] } : {}),
       ...(seatMatch ? { airplaneSeat: seatMatch[1].toUpperCase() } : {}),
       ...(cabinMatch ? { class: cabinMatch[1] } : {}),
-      ...(price ? price : {}),
-      ...(cancelled ? { reservationStatus: 'ReservationCancelled' } : { reservationStatus: 'ReservationConfirmed' }),
+      ...(price ?? {}),
+      reservationStatus: cancelled ? 'ReservationCancelled' : 'ReservationConfirmed',
       reservationFor: {
         '@type': 'Flight',
         flightNumber,
@@ -304,19 +358,21 @@ export function extractCnFlights(text: string): KiReservation[] {
 
 /** Extract Chinese hotel booking confirmations (携程/飞猪/美团/华住/酒店集团确认单). */
 export function extractCnHotels(text: string): KiReservation[] {
-  const hotelNameMatch = /(?:酒店名称|入住酒店|预订酒店|民宿名称)\s*[:：]\s*([^\n]{2,60})/.exec(text);
+  const hotelNameMatch = /(?:酒店名称|入住酒店|预订酒店|民宿名称)[:：][ \t]{0,3}([^\n]{2,60})/.exec(text);
   if (!hotelNameMatch) return [];
 
   const hotelName = hotelNameMatch[1].trim();
-  const checkInRaw = /(?:入住日期|入住时间|Check-?in)\s*[:：]\s*([^\n]{6,30})/i.exec(text)?.[1];
-  const checkOutRaw = /(?:离店日期|退房日期|离店时间|Check-?out)\s*[:：]\s*([^\n]{6,30})/i.exec(text)?.[1];
+  const checkInRaw = /(?:入住日期|入住时间|Check-?in)[:：][ \t]{0,3}([^\n]{6,30})/i.exec(text)?.[1];
+  const checkOutRaw = /(?:离店日期|退房日期|离店时间|Check-?out)[:：][ \t]{0,3}([^\n]{6,30})/i.exec(text)?.[1];
 
   let checkIn = checkInRaw ? parseDateIso(checkInRaw) : null;
   let checkOut = checkOutRaw ? parseDateIso(checkOutRaw) : null;
 
   if (!checkIn || !checkOut) {
     const range =
-      /(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?)\s*(?:至|到|-|—|~)\s*(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?)/.exec(text);
+      /(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?)[ \t]{0,3}(?:至|到|-|—|~)[ \t]{0,3}(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?)/.exec(
+        text,
+      );
     if (range) {
       checkIn = checkIn ?? parseDateIso(range[1]);
       checkOut = checkOut ?? parseDateIso(range[2]);
@@ -324,9 +380,9 @@ export function extractCnHotels(text: string): KiReservation[] {
   }
   if (!checkIn) return [];
 
-  const address = /(?:酒店地址|民宿地址|地址)\s*[:：]\s*([^\n]{4,100})/.exec(text)?.[1]?.trim();
-  const phone = /(?:酒店电话|联系电话|前台电话|电话)\s*[:：]\s*([+\d()\s-]{7,24})/.exec(text)?.[1]?.trim();
-  const orderMatch = /(?:确认号|订单号|预订号)\s*[:：]\s*([A-Z0-9-]{5,24})/i.exec(text);
+  const address = /(?:酒店地址|民宿地址|地址)[:：][ \t]{0,3}([^\n]{4,100})/.exec(text)?.[1]?.trim();
+  const phone = /(?:酒店电话|联系电话|前台电话|电话)[:：][ \t]{0,3}([+\d()\s-]{7,24})/.exec(text)?.[1]?.trim();
+  const orderMatch = /(?:确认号|订单号|预订号)[:：][ \t]{0,3}([A-Z0-9-]{5,24})/i.exec(text);
   const price = parsePrice(text);
   const cancelled = /订单已取消|已取消预订/.test(text);
 
@@ -336,8 +392,8 @@ export function extractCnHotels(text: string): KiReservation[] {
       ...(orderMatch ? { reservationNumber: orderMatch[1] } : {}),
       checkinTime: checkIn,
       ...(checkOut ? { checkoutTime: checkOut } : {}),
-      ...(price ? price : {}),
-      ...(cancelled ? { reservationStatus: 'ReservationCancelled' } : { reservationStatus: 'ReservationConfirmed' }),
+      ...(price ?? {}),
+      reservationStatus: cancelled ? 'ReservationCancelled' : 'ReservationConfirmed',
       reservationFor: {
         '@type': 'LodgingBusiness',
         name: hotelName,

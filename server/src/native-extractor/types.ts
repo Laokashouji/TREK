@@ -1,47 +1,13 @@
 /**
- * Schema.org JSON-LD reservation types emitted by the native booking extractor.
+ * Shared Schema.org helpers for the native booking extractor.
  *
- * Intentionally structurally identical to `KiReservation` in
- * `src/nest/booking-import/kitinerary.types.ts` so the CLI speaks the exact
- * contract `KitineraryExtractorService` and `kitinerary-mapper.ts` expect,
- * without importing anything from `src/nest/`.
+ * Re-exports the canonical `KiReservation` / `KiDateTimeish` / `KiGeo` types
+ * from `kitinerary.types.ts` (public `.types.ts` surface) so there is a single
+ * source of truth for the extractor contract.
  */
+import type { KiDateTimeish, KiGeo, KiReservation } from '../nest/booking-import/kitinerary.types';
 
-interface KiDateTime {
-  '@type': 'QDateTime';
-  '@value': string;
-  timezone?: string;
-}
-
-export type KiDateTimeish = string | KiDateTime | null | undefined;
-
-export interface KiGeo {
-  '@type'?: string;
-  latitude?: number;
-  longitude?: number;
-}
-
-export interface KiReservation {
-  '@type': string;
-  trekTypeGuessed?: boolean;
-  reservationNumber?: string;
-  checkinTime?: KiDateTimeish;
-  checkoutTime?: KiDateTimeish;
-  pickupTime?: KiDateTimeish;
-  dropoffTime?: KiDateTimeish;
-  startTime?: KiDateTimeish;
-  endTime?: KiDateTimeish;
-  reservationFor?: Record<string, unknown>;
-  pickupLocation?: Record<string, unknown>;
-  dropoffLocation?: Record<string, unknown>;
-  seat?: string;
-  class?: string;
-  platform?: string;
-  price?: number | string;
-  priceCurrency?: string;
-  reservationStatus?: string;
-  [key: string]: unknown;
-}
+export type { KiDateTimeish, KiGeo, KiReservation };
 
 /** Reservation `@type` values that TREK's `kitinerary-mapper.ts` maps. */
 const SUPPORTED_RESERVATION_TYPES = new Set<string>([
@@ -84,6 +50,14 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Add `days` calendar days to an ISO `YYYY-MM-DD` date string (UTC-safe). */
+export function addDaysIso(dateIso: string, days: number): string {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso);
+  if (!parts) return dateIso;
+  const dt = new Date(Date.UTC(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]) + days));
+  return dt.toISOString().slice(0, 10);
+}
+
 /** Decode common HTML entities in text extracted from HTML/Microdata snippets. */
 export function decodeBasicHtmlEntities(input: string): string {
   if (!input.includes('&')) return input;
@@ -108,12 +82,38 @@ export function decodeBasicHtmlEntities(input: string): string {
   });
 }
 
-/** Strip HTML tags in a single linear pass (no backtracking regexes). */
+function dropElementLinear(html: string, tagName: string): string {
+  const lower = html.toLowerCase();
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  let out = '';
+  let cursor = 0;
+
+  while (cursor < lower.length) {
+    const start = lower.indexOf(openToken, cursor);
+    if (start === -1) break;
+    const nextChar = lower[start + openToken.length];
+    if (nextChar && !/[\s/>]/.test(nextChar)) {
+      out += html.slice(cursor, start + openToken.length);
+      cursor = start + openToken.length;
+      continue;
+    }
+    const end = lower.indexOf(closeToken, start + openToken.length);
+    if (end === -1) break;
+    out += `${html.slice(cursor, start)} `;
+    cursor = end + closeToken.length;
+  }
+
+  return out + html.slice(cursor);
+}
+
+/** Drop `<script>`/`<style>` blocks and strip HTML tags in linear passes (no backtracking regexes). */
 export function stripHtmlLinear(html: string): string {
+  const withoutAssets = dropElementLinear(dropElementLinear(html, 'script'), 'style');
   let out = '';
   let inTag = false;
-  for (let i = 0; i < html.length; i++) {
-    const ch = html[i];
+  for (let i = 0; i < withoutAssets.length; i++) {
+    const ch = withoutAssets[i];
     if (ch === '<') {
       inTag = true;
       out += ' ';

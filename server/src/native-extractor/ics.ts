@@ -2,8 +2,9 @@
  * RFC 5545 iCalendar (`.ics`) booking extractor.
  *
  * Parses `VEVENT` blocks (including folded lines, `TZID` parameters, `GEO`,
- * `LOCATION`, `STATUS`, and confirmation numbers in `DESCRIPTION`) and maps
- * travel events into Schema.org `KiReservation` nodes.
+ * `LOCATION`, `STATUS`, and confirmation numbers in `DESCRIPTION`) while
+ * ignoring nested `VALARM` components, and maps travel events into Schema.org
+ * `KiReservation` nodes.
  */
 import type { KiDateTimeish, KiGeo, KiReservation } from './types';
 
@@ -22,6 +23,11 @@ interface IcsEvent {
   geo?: KiGeo;
   dtstart?: IcsProp;
   dtend?: IcsProp;
+}
+
+export interface IcsExtractOptions {
+  /** When false (used for email attachments), omit unclassified generic calendar meetings. */
+  includeGenericEvents?: boolean;
 }
 
 function unfoldLines(raw: string): string[] {
@@ -93,11 +99,13 @@ function parseGeo(value: string): KiGeo | undefined {
 }
 
 function extractConfirmation(text: string): string | undefined {
-  const match =
-    /(?:confirmation|booking|reservation|reference|pnr|order)\s*(?:number|code|no\.?|id|#)?\s*[:#：]\s*([A-Z0-9-]{5,20})/i.exec(
+  const en =
+    /(?:confirmation|booking|reservation|reference|pnr|order)(?:[ \t]+(?:number|code|no\.?|id|#))?[ \t]*[:#：][ \t]*([A-Z0-9-]{5,20})/i.exec(
       text,
-    ) ?? /(?:订单号|确认号|取票号|票号)\s*[:：]\s*([A-Z0-9-]{5,24})/i.exec(text);
-  return match ? match[1].trim() : undefined;
+    );
+  if (en) return en[1].trim();
+  const cn = /(?:订单号|确认号|取票号|票号)[ \t]*[:：][ \t]*([A-Z0-9-]{5,24})/i.exec(text);
+  return cn ? cn[1].trim() : undefined;
 }
 
 function mapStatus(status: string | undefined): string | undefined {
@@ -109,7 +117,22 @@ function mapStatus(status: string | undefined): string | undefined {
   return undefined;
 }
 
-function mapIcsEvent(ev: IcsEvent): KiReservation | null {
+function stripHotelPrefix(summary: string): string {
+  const prefixes = [
+    /^check-?in[ \t]+at[ \t]+/i,
+    /^check-?in[ \t]*[:：-][ \t]*/i,
+    /^stay[ \t]+at[ \t]+/i,
+    /^hotel[ \t]*[:：-][ \t]*/i,
+    /^入住[ \t]*[:：-]?[ \t]*/,
+  ];
+  let out = summary.trim();
+  for (const re of prefixes) {
+    out = out.replace(re, '');
+  }
+  return out.trim();
+}
+
+function mapIcsEvent(ev: IcsEvent, includeGenericEvents: boolean): KiReservation | null {
   const summary = ev.summary?.trim() ?? '';
   const description = ev.description?.trim() ?? '';
   const combined = `${summary}\n${description}`;
@@ -121,8 +144,8 @@ function mapIcsEvent(ev: IcsEvent): KiReservation | null {
   const reservationStatus = mapStatus(ev.status);
 
   // 1. Flight event (flight code + two IATA codes or explicit flight keywords)
-  const flightMatch = /\b([A-Z]{2}|[A-Z]\d|\d[A-Z])\s?(\d{2,4})\b/.exec(summary);
-  const iataPair = /\b([A-Z]{3})\s*(?:->|→|-|–|to)\s*([A-Z]{3})\b/.exec(combined);
+  const flightMatch = /\b([A-Z]{2}|[A-Z]\d|\d[A-Z]) ?(\d{2,4})\b/.exec(summary);
+  const iataPair = /\b([A-Z]{3})[ \t]*(?:->|→|-|–|to)[ \t]*([A-Z]{3})\b/.exec(combined);
   if (
     (flightMatch && (iataPair || /\b(?:flight|airlines?|airways?)\b|航班|飞往/i.test(combined))) ||
     (iataPair && /\bflight\b|航班/i.test(combined))
@@ -149,34 +172,9 @@ function mapIcsEvent(ev: IcsEvent): KiReservation | null {
     };
   }
 
-  // 2. Train event
-  const trainMatch = /\b([GDCZTK]\d{1,4}|ICE\s?\d{1,4}|TGV\s?\d{1,4}|IC\s?\d{1,4}|EC\s?\d{1,4}|RJ\s?\d{1,4})\b/i.exec(
-    summary,
-  );
-  if (trainMatch || /\b(?:train|rail|shinkansen|eurostar|amtrak)\b|高铁|动车|火车|列车/i.test(summary)) {
-    const route = /([^(\-→\n]{2,30})\s*(?:->|→|–|-)\s*([^(\-→\n]{2,30})/.exec(
-      summary.replace(/^(?:train|高铁|动车|火车)\s*/i, ''),
-    );
-    const fromName = route ? route[1].replace(/\b[GDCZTK]\d{1,4}\b/i, '').trim() : undefined;
-    const toName = route ? route[2].trim() : undefined;
-    return {
-      '@type': 'TrainReservation',
-      ...(reservationNumber ? { reservationNumber } : {}),
-      ...(reservationStatus ? { reservationStatus } : {}),
-      reservationFor: {
-        '@type': 'TrainTrip',
-        ...(trainMatch ? { trainNumber: trainMatch[1].replace(/\s+/g, '') } : {}),
-        ...(fromName ? { departureStation: { name: fromName } } : {}),
-        ...(toName ? { arrivalStation: { name: toName } } : {}),
-        ...(startTime ? { departureTime: startTime } : {}),
-        ...(endTime ? { arrivalTime: endTime } : {}),
-      },
-    };
-  }
-
-  // 3. Hotel / Lodging event
+  // 2. Hotel / Lodging event (checked before loose train codes like "Hotel K11")
   if (/\b(?:hotel|check-?in|stay at|airbnb|hostel|resort|lodging|booking\.com)\b|酒店|民宿|入住|客栈/i.test(summary)) {
-    const hotelName = summary.replace(/^(?:check-?in(?:\s+at)?|stay\s+at|hotel|入住)\s*[:：-]?\s*/i, '').trim();
+    const hotelName = stripHotelPrefix(summary);
     return {
       '@type': 'LodgingReservation',
       ...(reservationNumber ? { reservationNumber } : {}),
@@ -193,7 +191,7 @@ function mapIcsEvent(ev: IcsEvent): KiReservation | null {
     };
   }
 
-  // 4. Rental car event
+  // 3. Rental car event
   if (/\b(?:car rental|rental car|car hire|hertz|avis|sixt|enterprise|budget)\b|租车|取车/i.test(summary)) {
     return {
       '@type': 'RentalCarReservation',
@@ -209,7 +207,7 @@ function mapIcsEvent(ev: IcsEvent): KiReservation | null {
     };
   }
 
-  // 5. Restaurant reservation
+  // 4. Restaurant reservation
   if (/\b(?:restaurant|dinner|lunch|opentable|resy|table for)\b|餐厅|订座|晚宴/i.test(summary)) {
     return {
       '@type': 'FoodEstablishmentReservation',
@@ -226,7 +224,38 @@ function mapIcsEvent(ev: IcsEvent): KiReservation | null {
     };
   }
 
-  // 6. Generic event / attraction ticket
+  // 5. Train event (case-sensitive code or explicit rail keywords to avoid false positives)
+  const trainMatch = /\b([GDCZTK]\d{1,4}|ICE ?\d{1,4}|TGV ?\d{1,4}|IC ?\d{1,4}|EC ?\d{1,4}|RJ ?\d{1,4})\b/.exec(
+    summary,
+  );
+  if (trainMatch || /\b(?:train|rail|shinkansen|eurostar|amtrak)\b|高铁|动车|火车|列车/i.test(summary)) {
+    const cleanedSummary = summary.replace(/^(?:train|高铁|动车|火车)[ \t]+/i, '');
+    const route = /([^(\-→\n]{2,30})[ \t]*(?:->|→|–|-)[ \t]*([^(\-→\n]{2,30})/.exec(cleanedSummary);
+    const fromName = route
+      ? route[1].replace(/\b(?:[GDCZTK]\d{1,4}|ICE ?\d{1,4}|TGV ?\d{1,4})\b/, '').trim()
+      : undefined;
+    const toName = route ? route[2].trim() : undefined;
+    return {
+      '@type': 'TrainReservation',
+      ...(reservationNumber ? { reservationNumber } : {}),
+      ...(reservationStatus ? { reservationStatus } : {}),
+      reservationFor: {
+        '@type': 'TrainTrip',
+        ...(trainMatch ? { trainNumber: trainMatch[1].replaceAll(' ', '') } : {}),
+        ...(fromName ? { departureStation: { name: fromName } } : {}),
+        ...(toName ? { arrivalStation: { name: toName } } : {}),
+        ...(startTime ? { departureTime: startTime } : {}),
+        ...(endTime ? { arrivalTime: endTime } : {}),
+      },
+    };
+  }
+
+  // 6. Generic event / attraction ticket (in emails, require ticket/booking signal so plain meeting invites don't block fallback)
+  const looksLikeTicket =
+    Boolean(reservationNumber) ||
+    /\b(?:ticket|admission|museum|concert|show|tour|entry|pass)\b|门票|演出|展览|入场/i.test(combined);
+  if (!includeGenericEvents && !looksLikeTicket) return null;
+
   return {
     '@type': 'EventReservation',
     ...(reservationNumber ? { reservationNumber } : {}),
@@ -251,24 +280,39 @@ function mapIcsEvent(ev: IcsEvent): KiReservation | null {
 }
 
 /** Parse RFC 5545 `.ics` content into `KiReservation[]`. */
-export function extractIcsReservations(icsText: string): KiReservation[] {
+export function extractIcsReservations(icsText: string, options: IcsExtractOptions = {}): KiReservation[] {
   if (!/BEGIN:VCALENDAR/i.test(icsText)) return [];
+  const includeGenericEvents = options.includeGenericEvents ?? true;
 
   const events: IcsEvent[] = [];
   let current: IcsEvent | null = null;
+  let alarmDepth = 0;
 
   for (const line of unfoldLines(icsText)) {
     const upper = line.trim().toUpperCase();
     if (upper === 'BEGIN:VEVENT') {
       current = {};
+      alarmDepth = 0;
       continue;
     }
     if (upper === 'END:VEVENT') {
       if (current) events.push(current);
       current = null;
+      alarmDepth = 0;
       continue;
     }
     if (!current) continue;
+
+    // Nested VALARM blocks carry their own SUMMARY/DESCRIPTION; never let them overwrite VEVENT fields.
+    if (upper === 'BEGIN:VALARM') {
+      alarmDepth++;
+      continue;
+    }
+    if (upper === 'END:VALARM') {
+      if (alarmDepth > 0) alarmDepth--;
+      continue;
+    }
+    if (alarmDepth > 0) continue;
 
     const prop = parsePropLine(line);
     if (!prop) continue;
@@ -302,7 +346,7 @@ export function extractIcsReservations(icsText: string): KiReservation[] {
 
   const results: KiReservation[] = [];
   for (const ev of events) {
-    const mapped = mapIcsEvent(ev);
+    const mapped = mapIcsEvent(ev, includeGenericEvents);
     if (mapped) results.push(mapped);
   }
   return results;

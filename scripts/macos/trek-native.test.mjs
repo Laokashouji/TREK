@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { buildDefaultEnvContent, renderLaunchdPlist, SERVICE_LABEL } from './trek-native.mjs';
+import { buildDefaultEnvContent, formatLocalOrigin, renderLaunchdPlist, SERVICE_LABEL } from './trek-native.mjs';
 
 describe('trek-native macOS runner helpers', () => {
   it('generates a secure local default .env with a 64-hex ENCRYPTION_KEY', () => {
@@ -11,6 +11,15 @@ describe('trek-native macOS runner helpers', () => {
     assert.match(env, /COOKIE_SECURE=false/);
     assert.match(env, /TZ=Asia\/Shanghai/);
     assert.match(env, /ENCRYPTION_KEY=[0-9a-f]{64}/);
+  });
+
+  it('formats local origins safely for wildcard, IPv4, and IPv6 hosts', () => {
+    assert.equal(formatLocalOrigin(undefined, '3000'), 'http://127.0.0.1:3000');
+    assert.equal(formatLocalOrigin('0.0.0.0', '3000'), 'http://127.0.0.1:3000');
+    assert.equal(formatLocalOrigin('::', '3000'), 'http://127.0.0.1:3000');
+    assert.equal(formatLocalOrigin('::1', '3000'), 'http://[::1]:3000');
+    assert.equal(formatLocalOrigin('[::1]', '3000'), 'http://[::1]:3000');
+    assert.equal(formatLocalOrigin('127.0.0.1', '4000'), 'http://127.0.0.1:4000');
   });
 
   it('renders a valid launchd plist targeting the native Node runtime', () => {

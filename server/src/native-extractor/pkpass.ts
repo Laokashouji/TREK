@@ -5,7 +5,7 @@
  * strict uncompressed size cap on `pass.json` to guard against zip bombs.
  */
 import { parseBcbp } from './bcbp';
-import { isRecord, type KiReservation } from './types';
+import { addDaysIso, isRecord, type KiReservation } from './types';
 
 import unzipper from 'unzipper';
 
@@ -89,7 +89,7 @@ function primaryGeo(pass: PassJson): { latitude: number; longitude: number } | u
 function normalizeIsoDateTime(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const trimmed = value.trim();
-  if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) {
+  if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) {
     return trimmed.replace(' ', 'T');
   }
   return undefined;
@@ -97,7 +97,7 @@ function normalizeIsoDateTime(value: string | undefined): string | undefined {
 
 function extractTimeHm(value: string | undefined): string | undefined {
   if (!value) return undefined;
-  const match = /\b([01]?\d|2[0-3]):([0-5]\d)\b/.exec(value);
+  const match = /(?:^|[^\d])([01]?\d|2[0-3]):([0-5]\d)(?!\d)/.exec(value);
   return match ? `${match[1].padStart(2, '0')}:${match[2]}` : undefined;
 }
 
@@ -135,7 +135,12 @@ function extractBoardingPass(pass: PassJson, style: PassStyle): KiReservation[] 
             rf.arrivalTime = arrIso;
           } else if (typeof rf.departureTime === 'string') {
             const arrHm = extractTimeHm(arrTimeField);
-            if (arrHm) rf.arrivalTime = `${rf.departureTime.slice(0, 10)}T${arrHm}:00`;
+            if (arrHm) {
+              const depDate = rf.departureTime.slice(0, 10);
+              const depHm = extractTimeHm(rf.departureTime);
+              const arrDate = depHm && arrHm < depHm ? addDaysIso(depDate, 1) : depDate;
+              rf.arrivalTime = `${arrDate}T${arrHm}:00`;
+            }
           }
           if (pass.organizationName && isRecord(rf.airline) && !rf.airline.name) {
             rf.airline = { ...rf.airline, name: pass.organizationName };
@@ -323,17 +328,52 @@ function extractGenericPass(pass: PassJson, style: PassStyle): KiReservation[] {
   ];
 }
 
+/**
+ * Stream a ZIP entry with a strict inflated byte cap so a zip bomb with a
+ * forged header size cannot exhaust memory before the limit fires.
+ */
+async function readBoundedEntry(entry: unzipper.File, maxBytes: number): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const stream = entry.stream();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (value: Buffer | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    stream.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        stream.destroy();
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('end', () => finish(Buffer.concat(chunks)));
+    stream.on('error', () => finish(null));
+  });
+}
+
 /** Parse an Apple Wallet `.pkpass` buffer into `KiReservation[]`. */
 export async function extractPkpassReservations(buffer: Buffer): Promise<KiReservation[]> {
   if (!isZipBuffer(buffer)) return [];
 
-  const directory = await unzipper.Open.buffer(buffer);
+  let directory: unzipper.CentralDirectory;
+  try {
+    directory = await unzipper.Open.buffer(buffer);
+  } catch {
+    return [];
+  }
+
   const passEntry = directory.files.find((f) => f.path === 'pass.json' || f.path.endsWith('/pass.json'));
   if (!passEntry) return [];
-  if (passEntry.uncompressedSize > MAX_PASS_JSON_BYTES) return [];
 
-  const content = await passEntry.buffer();
-  if (content.length > MAX_PASS_JSON_BYTES) return [];
+  const content = await readBoundedEntry(passEntry, MAX_PASS_JSON_BYTES);
+  if (!content) return [];
 
   let parsed: unknown;
   try {

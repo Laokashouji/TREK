@@ -29,9 +29,13 @@ async function readPdfText(buffer: Buffer): Promise<string> {
   const parser = new PDFParse({ data: new Uint8Array(buffer) });
   try {
     const res = await parser.getText({ cellSeparator: ' ' });
-    return (res.text ?? '').replace(/[ \t]+/g, ' ').trim();
+    // Preserve intra-line spaces so fixed-width IATA BCBP strings remain intact.
+    return (res.text ?? '').replace(/\r\n?/g, '\n').trim();
+  } catch {
+    // Corrupt, truncated or encrypted PDFs degrade cleanly to empty so sibling attachments / AI fallback still run.
+    return '';
   } finally {
-    await parser.destroy?.();
+    await parser.destroy?.().catch(() => {});
   }
 }
 
@@ -92,7 +96,7 @@ export async function extractBookings(buffer: Buffer, fileName: string, depth = 
 
   // 2. iCalendar `.ics`
   if (ext === '.ics' || isIcsBuffer(buffer)) {
-    return deduplicate(extractIcsReservations(buffer.toString('utf8')));
+    return deduplicate(extractIcsReservations(buffer.toString('utf8'), { includeGenericEvents: depth === 0 }));
   }
 
   // 3. PDF document
@@ -113,11 +117,11 @@ export async function extractBookings(buffer: Buffer, fileName: string, depth = 
       for (const html of mail.htmlParts) {
         found.push(...extractHtmlReservations(html));
       }
-      const attachmentResults = await Promise.all(
+      const attachmentResults = await Promise.allSettled(
         mail.attachments.map((att) => extractBookings(att.data, att.fileName, depth + 1)),
       );
-      for (const items of attachmentResults) {
-        found.push(...items);
+      for (const settled of attachmentResults) {
+        if (settled.status === 'fulfilled') found.push(...settled.value);
       }
       if (found.length === 0) {
         const plainParts = [mail.subject, ...mail.textParts, ...mail.htmlParts.map((h) => stripHtmlLinear(h))].filter(

@@ -9,7 +9,7 @@
  *   - Other platforms / exited process: returns `null` so the supervisor falls
  *     back to the last reported heartbeat value.
  */
-import { execFileSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 
 const PS_BINARY_DARWIN = '/bin/ps';
@@ -20,11 +20,13 @@ export function readProcessRssBytes(pid: number, platform: NodeJS.Platform = pro
 
   if (platform === 'darwin') {
     try {
-      const out = execFileSync(PS_BINARY_DARWIN, ['-o', 'rss=', '-p', String(pid)], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: PS_TIMEOUT_MS,
-      }).trim();
+      const out = childProcess
+        .execFileSync(PS_BINARY_DARWIN, ['-o', 'rss=', '-p', String(pid)], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: PS_TIMEOUT_MS,
+        })
+        .trim();
       const kb = Number.parseInt(out, 10);
       return Number.isFinite(kb) && kb > 0 ? kb * 1024 : null;
     } catch {

@@ -286,6 +286,7 @@ function extractMicrodataReservations(html: string): KiReservation[] {
     const parentObj = currentObject();
 
     let createdObj: Record<string, unknown> | null = null;
+    let captureTextProp: string | null = null;
     if (hasScope) {
       createdObj = {};
       const itemType = attrs.get('itemtype');
@@ -309,6 +310,8 @@ function extractMicrodataReservations(html: string): KiReservation[] {
       if (directVal) {
         assignProp(parentObj, propName, directVal);
         if (selfClosing || VOID_TAGS.has(tagName)) continue;
+      } else {
+        captureTextProp = propName;
       }
     }
 
@@ -316,7 +319,7 @@ function extractMicrodataReservations(html: string): KiReservation[] {
       stack.push({
         tagName,
         object: createdObj,
-        propName: createdObj ? null : propName,
+        propName: captureTextProp,
         parentObject: parentObj,
         textParts: [],
       });
