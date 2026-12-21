@@ -69,6 +69,8 @@ describe('pg-tools', () => {
       expect(looked.slice(0, 6)).toEqual(
         [19, 18, 17, 16, 15, 14].map((major) => path.join(`/usr/lib/postgresql/${major}/bin`, 'pg_dump')),
       );
+      expect(looked).toContain(path.join('/opt/homebrew/opt/postgresql@19/bin', 'pg_dump'));
+      expect(looked).toContain(path.join('/opt/homebrew/bin', 'pg_dump'));
     } finally {
       access.mockRestore();
     }

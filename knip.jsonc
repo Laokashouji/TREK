@@ -12,7 +12,7 @@
   "ignoreUnresolved": ["tsconfig-paths/register"],
   "workspaces": {
     ".": {
-      "entry": ["scripts/ci/*.mjs", "scripts/*.{cjs,mts}"],
+      "entry": ["scripts/ci/*.mjs", "scripts/macos/*.mjs", "scripts/*.{cjs,mts}"],
       "project": ["scripts/**/*.{mjs,cjs,mts}"],
       // An optional peer of tsdown, which loads shared/tsdown.config.ts through
       // it; nothing imports it by name. eslint and prettier are the workspaces'
@@ -50,6 +50,8 @@
         "src/bootstrap.ts",
         // The move of a SQLite install into Postgres, run by hand (npm run db:move-to-postgres, dist/ in the image).
         "src/move-to-postgres.ts",
+        // Standalone macOS / cross-platform booking extractor CLI invoked via server/bin/kitinerary-extractor.
+        "src/native-extractor/cli.ts",
         // Read by the MikroORM CLI and at boot, by path.
         "src/mikro-orm.config.ts",
         // Started with child_process.fork() by the plugin supervisor (nest/plugins/paths.ts).

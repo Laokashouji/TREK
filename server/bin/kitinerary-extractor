@@ -1,0 +1,31 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * Executable drop-in replacement for KDE's `kitinerary-extractor` on macOS
+ * (and any host without Linux's `libkitinerary-bin`).
+ *
+ * Uses the compiled bundle (`dist/native-extractor/cli.js`) when present, and
+ * falls back to running the TypeScript source via `tsx` before a build exists.
+ */
+const { execFileSync } = require('node:child_process');
+const { existsSync } = require('node:fs');
+const { dirname, join } = require('node:path');
+
+const serverRoot = dirname(__dirname);
+const compiledCli = join(serverRoot, 'dist', 'native-extractor', 'cli.js');
+const sourceCli = join(serverRoot, 'src', 'native-extractor', 'cli.ts');
+const args = process.argv.slice(2);
+
+try {
+  if (existsSync(compiledCli)) {
+    execFileSync(process.execPath, [compiledCli, ...args], { stdio: 'inherit' });
+  } else {
+    execFileSync(process.execPath, ['--import', 'tsx', sourceCli, ...args], {
+      cwd: serverRoot,
+      stdio: 'inherit',
+    });
+  }
+} catch (err) {
+  const code = typeof err === 'object' && err !== null && 'status' in err ? Number(err.status) : 1;
+  process.exit(Number.isFinite(code) && code > 0 ? code : 1);
+}

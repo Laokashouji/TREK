@@ -174,6 +174,19 @@ export class KitineraryExtractorService implements OnModuleInit {
       }
     }
 
+    // Fallback: bundled cross-platform / macOS native extractor shipped with TREK
+    // (`<server>/bin/kitinerary-extractor`), speaking the same CLI contract when
+    // KDE's Linux `libkitinerary-bin` is unavailable.
+    const bundled = join(__dirname, '..', '..', '..', 'bin', BINARY_NAME);
+    if (existsSync(bundled)) {
+      try {
+        execFileSync(bundled, ['--version'], { stdio: 'pipe', timeout: 3000 });
+        return bundled;
+      } catch {
+        /* present but not runnable */
+      }
+    }
+
     return null;
   }
 }

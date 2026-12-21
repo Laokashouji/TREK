@@ -25,6 +25,7 @@ import type { INestApplication } from '@nestjs/common';
 
 import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 
 // Before any outbound request: Node's 250 ms per-address attempt is shorter
 // than a round trip from Australia to Europe, which cut off every connection
@@ -54,12 +55,14 @@ const onListen = () => {
   const origins = env.http.allowedOriginsRaw || '(same-origin)';
   const appUrl = getAppUrl();
   const resolvedAppUrl = getMcpSafeUrl();
+  const dataPaths = resolveDataPaths(env);
+  const inDocker = fs.existsSync('/.dockerenv');
   const banner = [
     '──────────────────────────────────────',
     '  TREK API started',
     `  Version         ${APP_VERSION}`,
     ...(HOST ? [`  Host:           ${HOST}`] : []),
-    `  Container Port: ${PORT}`,
+    `  ${inDocker ? 'Container Port' : 'Port          '}: ${PORT}`,
     `  App URL:        ${appUrl}`,
     `  Environment:    ${env.app.nodeEnv || 'development'}`,
     // Which database this process runs on, so an operator sees after a move
@@ -69,7 +72,7 @@ const onListen = () => {
     `  Timezone:       ${tz}`,
     `  Origins:        ${origins}`,
     `  Log level:      ${LOG_LVL}`,
-    `  Log file:       /app/data/logs/trek.log`,
+    `  Log file:       ${path.join(dataPaths.logsDir, 'trek.log')}`,
     `  PID:            ${process.pid}`,
     `  User:           uid=${process.getuid?.()} gid=${process.getgid?.()}`,
     '──────────────────────────────────────',
