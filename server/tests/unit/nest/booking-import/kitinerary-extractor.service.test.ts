@@ -139,6 +139,20 @@ describe('KitineraryExtractorService binary probe', () => {
     expect(boot({ searchPath: ['/broken', '/good'] }).isAvailable()).toBe(true);
     expect(execFileSync).toHaveBeenLastCalledWith(onPath('/good'), ['--version'], expect.anything());
   });
+
+  it('KIT-EXT-018: falls back to the bundled native extractor when no system binary is installed', () => {
+    const bundled = join(__dirname, '..', '..', '..', '..', 'bin', 'kitinerary-extractor');
+    existsSync.mockImplementation((p: string) => p === bundled);
+    execFileSync.mockReturnValue(Buffer.from('trek-native-extractor 5.3.0\n'));
+
+    const described = boot().describe();
+    expect(described).toEqual({
+      available: true,
+      path: bundled,
+      version: '5.3.0',
+      configuredPath: null,
+    });
+  });
 });
 
 // #2261 — the extractor's age decides which providers parse at all, and a stale

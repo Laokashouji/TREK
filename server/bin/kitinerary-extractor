@@ -1,0 +1,40 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * Executable drop-in replacement for KDE's `kitinerary-extractor` on macOS
+ * (and any host without Linux's `libkitinerary-bin`).
+ *
+ * Runs the compiled native extractor directly in-process when `dist/` is built
+ * (zero extra subprocess hop), and falls back to `tsx` when invoked from a raw
+ * source tree before `npm run build`.
+ */
+const { execFileSync } = require('node:child_process');
+const { existsSync } = require('node:fs');
+const { dirname, join } = require('node:path');
+
+const serverRoot = dirname(__dirname);
+const compiledCli = join(serverRoot, 'dist', 'native-extractor', 'cli.js');
+const sourceCli = join(serverRoot, 'src', 'native-extractor', 'cli.ts');
+const args = process.argv.slice(2);
+
+if (existsSync(compiledCli)) {
+  const { runCli } = require(compiledCli);
+  void runCli(args)
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exitCode = 1;
+    });
+} else {
+  try {
+    execFileSync(process.execPath, ['--import', 'tsx', sourceCli, ...args], {
+      cwd: serverRoot,
+      stdio: 'inherit',
+    });
+  } catch (err) {
+    const code = typeof err === 'object' && err !== null && 'status' in err ? Number(err.status) : 1;
+    process.exit(Number.isFinite(code) && code > 0 ? code : 1);
+  }
+}

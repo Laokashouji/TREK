@@ -36,9 +36,10 @@ export class KitineraryExtractorService implements OnModuleInit {
 
   onModuleInit() {
     this.configuredPath = this.kitineraryEnv.extractorPath || null;
-    this.binaryPath = this.findBinary();
+    const found = this.findBinary();
+    this.binaryPath = found?.path ?? null;
     if (this.binaryPath) {
-      this.binaryVersion = this.probeVersion(this.binaryPath);
+      this.binaryVersion = found?.version !== undefined ? found.version : this.probeVersion(this.binaryPath);
       const version = this.binaryVersion ? ` (${this.binaryVersion})` : '';
       console.log(`[KItinerary] extractor found at: ${this.binaryPath}${version}`);
     } else {
@@ -67,12 +68,16 @@ export class KitineraryExtractorService implements OnModuleInit {
     };
   }
 
+  private parseVersionOutput(raw: string): string | null {
+    return raw.trim().split(/\s+/).pop() || null;
+  }
+
   /** `kitinerary-extractor 6.3.3` → `6.3.3`. Never throws: a binary that cannot
    *  answer --version can still extract, so this must not disable the feature. */
   private probeVersion(path: string): string | null {
     try {
       const out = execFileSync(path, ['--version'], { stdio: 'pipe', timeout: 3000 }).toString();
-      return out.trim().split(/\s+/).pop() || null;
+      return this.parseVersionOutput(out);
     } catch {
       return null;
     }
@@ -138,10 +143,10 @@ export class KitineraryExtractorService implements OnModuleInit {
     }
   }
 
-  private findBinary(): string | null {
+  private findBinary(): { path: string; version?: string | null } | null {
     const envPath = this.kitineraryEnv.extractorPath;
     if (envPath) {
-      if (existsSync(envPath)) return envPath;
+      if (existsSync(envPath)) return { path: envPath };
       console.warn(`[KItinerary] KITINERARY_EXTRACTOR_PATH="${envPath}" not found`);
       return null;
     }
@@ -150,7 +155,7 @@ export class KitineraryExtractorService implements OnModuleInit {
     try {
       for (const dir of readdirSync('/usr/lib')) {
         const candidate = join('/usr/lib', dir, 'libexec', 'kf6', BINARY_NAME);
-        if (existsSync(candidate)) return candidate;
+        if (existsSync(candidate)) return { path: candidate };
       }
     } catch {
       /* not a Debian system */
@@ -167,10 +172,23 @@ export class KitineraryExtractorService implements OnModuleInit {
       const candidate = join(dir, BINARY_NAME);
       if (!existsSync(candidate)) continue;
       try {
-        execFileSync(candidate, ['--version'], { stdio: 'pipe', timeout: 3000 });
-        return candidate;
+        const out = execFileSync(candidate, ['--version'], { stdio: 'pipe', timeout: 3000 }).toString();
+        return { path: candidate, version: this.parseVersionOutput(out) };
       } catch {
         /* present but not runnable — keep looking */
+      }
+    }
+
+    // Fallback: bundled cross-platform / macOS native extractor shipped with TREK
+    // (`<server>/bin/kitinerary-extractor`), speaking the same CLI contract when
+    // KDE's Linux `libkitinerary-bin` is unavailable.
+    const bundled = join(__dirname, '..', '..', '..', 'bin', BINARY_NAME);
+    if (existsSync(bundled)) {
+      try {
+        const out = execFileSync(bundled, ['--version'], { stdio: 'pipe', timeout: 3000 }).toString();
+        return { path: bundled, version: this.parseVersionOutput(out) };
+      } catch {
+        /* present but not runnable */
       }
     }
 

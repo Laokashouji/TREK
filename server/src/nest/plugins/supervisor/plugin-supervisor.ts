@@ -28,11 +28,11 @@ import {
   servedInvocation,
   waitBudget,
 } from './invocation-gate';
+import { readProcessRssBytes } from './process-rss';
 import type { EntityManager } from '@mikro-orm/core';
 
 import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs';
 
 export interface PluginRouteInfo {
   i: number;
@@ -949,20 +949,14 @@ export class PluginSupervisor {
   /**
    * Resident memory of the child, measured HOST-side from the OS — never trusting
    * the child's self-reported heartbeat rss (a malicious plugin can spoof it).
-   * On Linux (prod runs in a Linux container) this reads /proc/<pid>/statm; where
-   * that isn't available (dev on win/mac) it falls back to the reported value.
+   * Uses `/proc/<pid>/status` on Linux and `/bin/ps` on macOS; falls back to
+   * the reported value on platforms where neither is available.
    */
   private childRss(sup: Supervised): number {
     const pid = sup.child?.pid;
     if (pid) {
-      try {
-        // VmRSS is reported in kB and is page-size-independent (statm pages would
-        // undercount on 16K/64K-page kernels, loosening the cap).
-        const m = fs.readFileSync(`/proc/${pid}/status`, 'utf8').match(/^VmRSS:\s+(\d+)\s+kB/m);
-        if (m) return Number(m[1]) * 1024;
-      } catch {
-        /* not Linux / process gone — fall back */
-      }
+      const measured = readProcessRssBytes(pid);
+      if (measured !== null) return measured;
     }
     return sup.lastRss;
   }
